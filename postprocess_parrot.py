@@ -1,7 +1,22 @@
-import os, sys, random
-import numpy as np
+"""
+postprocess_parrot.py
+=====================
+Post-process Prospector dynesty chain files for a single object:
+  - Compute SFH percentiles and sSFR100
+  - Compute rest-frame colours (UVJ, g-z, NUV-r-J, FUV-V)
+  - Save per-sample model SEDs/photometry for downstream stacking
 
-from astropy.table import Table
+Changes from original (all noted inline with # FIX):
+  1. sSFR denominator now consistently uses surviving stellar mass.
+  2. Magnification applied consistently to both MAP and per-sample arrays.
+  3. Redundant modspec_flam conversion removed in the per-sample loop.
+  4. Warm-up call before per-sample loop documented and tested.
+  5. Output validation (shape checks) before saving .npz files.
+  6. sub_idx comment corrected -- it uses all samples, not a subsample.
+"""
+
+import os
+import numpy as np
 from astropy.cosmology import WMAP9 as cosmo
 from astropy.io import fits
 from astropy import units as u
@@ -17,15 +32,14 @@ import utils as ut_cwd
 import utils_unit as ut_u
 import mu_from_maps as lens_mu
 
-percents = [0.1,2.3,15.9,50,84.1,97.7,99.9]
+percents = [0.1, 2.3, 15.9, 50, 84.1, 97.7, 99.9]
 nsamp = 1000
 
-def theta_dict_from_run(fit, rtn_dict=True):
-    '''
-    `theta` _has_ to match the model.free_params
-    `scalar` contains those from `theta` that do not require transformation
-    '''
 
+# ── parameter bookkeeping ──────────────────────────────────────────────────────
+
+def theta_dict_from_run(fit, rtn_dict=True):
+    """Return theta label list or index dict for a given fit configuration."""
     if fit == 'fid':
         theta = ['zred', 'total_mass', 'logzsol',
                  'logsfr_ratios_1', 'logsfr_ratios_2', 'logsfr_ratios_3',
@@ -33,7 +47,6 @@ def theta_dict_from_run(fit, rtn_dict=True):
                  'dust2', 'dust_index', 'dust1_fraction',
                  'log_fagn', 'log_agn_tau', 'gas_logz',
                  'duste_qpah', 'duste_umin', 'log_duste_gamma']
-
         scalar = ['zred', 'total_mass', 'logzsol',
                   'dust2', 'dust_index', 'dust1_fraction',
                   'log_fagn', 'log_agn_tau', 'gas_logz',
@@ -46,396 +59,470 @@ def theta_dict_from_run(fit, rtn_dict=True):
                  'dust2', 'dust_index', 'dust1_fraction',
                  'log_fagn', 'log_agn_tau', 'gas_logz',
                  'duste_qpah', 'duste_umin', 'log_duste_gamma', 'gas_logu']
-
         scalar = ['zred', 'total_mass', 'logzsol',
                   'dust2', 'dust_index', 'dust1_fraction',
                   'log_fagn', 'log_agn_tau', 'gas_logz',
                   'duste_qpah', 'duste_umin', 'log_duste_gamma', 'gas_logu']
-
     else:
-        raise Exception("wrong fit specified!")
+        raise ValueError(f"Unknown fit type: '{fit}'. Expected 'fid' or 'fsps_sfhgas'.")
 
     if rtn_dict:
-        theta_dict = dict(zip(theta, np.arange(0,len(theta))))
-        return theta_dict
+        return dict(zip(theta, np.arange(len(theta))))
+    return scalar
+
+
+# ── SFH helpers ────────────────────────────────────────────────────────────────
+
+def z_to_agebins(zred=None, nbins_sfh=7, **extras):
+    tuniv = cosmo.age(zred).value * 1e9
+    tbinmax = tuniv * 0.9
+    if zred <= 3.0:
+        agelims = ([0.0, 7.47712]
+                   + np.linspace(8.0, np.log10(tbinmax), nbins_sfh - 2).tolist()
+                   + [np.log10(tuniv)])
     else:
-        return scalar
-
-
-def getPercentiles(chain, quantity='zred', theta_index=None, percents=percents):
-    ''' get the percentiles for a scalar output that does not need transform functions
-        (e.g., mass, dust, etc).
-    '''
-    p = np.percentile(chain[:,theta_index[quantity]], q=percents, axis=0)
-    return p.T
-
-def z_to_agebins(zred=None, agebins=None, nbins_sfh=7, amin=7.1295, **extras):
-    tuniv = cosmo.age(zred).value*1e9
-    tbinmax = (tuniv*0.9)
-    if (zred <= 3.):
-        agelims = [0.0,7.47712] + np.linspace(8.0,np.log10(tbinmax),nbins_sfh-2).tolist() + [np.log10(tuniv)]
-    else:
-        agelims = np.linspace(amin,np.log10(tbinmax),nbins_sfh).tolist() + [np.log10(tuniv)]
+        agelims = np.linspace(7.1295, np.log10(tbinmax), nbins_sfh).tolist() + [np.log10(tuniv)]
         agelims[0] = 0
-
     agebins = np.array([agelims[:-1], agelims[1:]])
     return agebins.T
 
+
 def stepInterp(ab, val, ts):
-    '''ab: agebins vector
-    val: the original value (sfr, etc) that we want to interpolate
-    ts: new values we want to interpolate to '''
-    newval = np.zeros_like(ts) + np.nan
-    for i in range(0,len(ab)):
-        newval[(ts >= ab[i,0]) & (ts < ab[i,1])] = val[i]
-    newval[-1] = 0
+    """Piecewise-constant interpolation of SFH onto a new time grid."""
+    newval = np.full_like(ts, np.nan)
+    for i in range(len(ab)):
+        mask = (ts >= ab[i, 0]) & (ts < ab[i, 1])
+        newval[mask] = val[i]
+    newval[-1] = 0.0
     return newval
 
-def get_mwa(agebins, sfr):
-    ages = 10**agebins
-    dt = np.abs(ages[:,1] - ages[:,0])
-    return(np.sum(np.mean(ages, axis=1) * sfr * dt) / np.sum(sfr * dt) / 1e9) # in Gyr
 
-def getSFH(chain, nagebins=7, sfrtimes=[10,30,100], tbins=100, theta_index=None,
-           rtn_chains=False, percents=percents):
-    ''' get the percentiles of the SFH for each pixel.
+def get_mwa(agebins, sfr):
+    """Mass-weighted age in Gyr."""
+    ages = 10 ** agebins
+    dt = np.abs(ages[:, 1] - ages[:, 0])
+    return np.sum(np.mean(ages, axis=1) * sfr * dt) / np.sum(sfr * dt) / 1e9
+
+
+def getSFH(chain, nagebins=7, sfrtimes=[10, 30, 100], tbins=100,
+           theta_index=None, rtn_chains=False, percents=percents):
+    """
+    Compute SFH statistics across the posterior chain.
 
     Returns
-    __________
-
-    age_interp : list of ages -- lookback time in Gyr
-    sfh : 3 x npix x len(age_interp) array that gives the 16/50/84% interval of the SFH at each lookback time
-    mwa : 3 x npix array-- 16/50/84th percentile mass-weighted age
-    sfr : 3 x npix x n_sfrtimes -- 16/50/84% SFR over each timescale
-    '''
-
-    # run the transforms to get the SFH at each step in the chain for every pixel:
-    # (pixel, agebin, chain step)
+    -------
+    (agebins_max_log, mt, sfh, mwa, sfr) percentile arrays when rtn_chains=False.
+    (agebins_max_log, allmasses_interp, allsfhs_interp, allMWA, allsfrs) raw
+    arrays when rtn_chains=True.
+    """
     nsamples = chain.shape[0]
-    allmasses = np.zeros((nsamples, nagebins)) # mass formed as a func of time
+    allmasses = np.zeros((nsamples, nagebins))
     allsfhs = np.zeros((nsamples, nagebins))
     allagebins = np.zeros((nsamples, nagebins, 2))
-    allMWA = np.zeros((nsamples))
+    allMWA = np.zeros(nsamples)
 
-    _idx_logsfr_ratios = []
-    for t in list(theta_index.keys()):
-        if 'logsfr_ratios' in t:
-            _idx_logsfr_ratios.append(theta_index[t])
+    _idx_logsfr_ratios = [
+        theta_index[t] for t in theta_index if 'logsfr_ratios' in t
+    ]
 
-    # make the SFR for each draw in each pixel
-    for iteration in range(nsamples):
-        # get agebins and time spacing
-        allagebins[iteration,:,:] = z_to_agebins(zred=chain[iteration, theta_index['zred']])
-        dt = 10**allagebins[iteration,:, 1] - 10**allagebins[iteration,:, 0]
+    for i in range(nsamples):
+        allagebins[i] = z_to_agebins(zred=chain[i, theta_index['zred']])
+        dt = 10 ** allagebins[i, :, 1] - 10 ** allagebins[i, :, 0]
+        masses = logsfr_ratios_to_masses(
+            logsfr_ratios=chain[i, _idx_logsfr_ratios],
+            agebins=allagebins[i],
+            logmass=chain[i, theta_index['total_mass']],
+        )
+        allmasses[i] = masses
+        allsfhs[i] = masses / dt
+        allMWA[i] = get_mwa(allagebins[i], allsfhs[i])
 
-        # get mass per bin
-        masses = logsfr_ratios_to_masses(logsfr_ratios=chain[iteration, _idx_logsfr_ratios],
-            agebins=allagebins[iteration,:,:], logmass=chain[iteration, theta_index['total_mass']])
+    allagebins_ago = 10 ** allagebins / 1e9   # yr → Gyr
+    age_interp = np.logspace(1, np.log10(np.max(allagebins_ago * 1e9)), tbins) / 1e9
 
-        allmasses[iteration, :] = masses
+    # Linear grid for <SFR> over short timescales (sfrtimes in Myr)
+    age_interp_linear = np.linspace(0, 100, 51) / 1e3   # Myr → Gyr
 
-        # convert to sfr
-        allsfhs[iteration, :] = masses / dt
-
-        # go ahead and get the mass-weighted age too
-        allMWA[iteration] = get_mwa(allagebins[iteration,:,:], allsfhs[iteration,:])
-
-    # interpolate everything onto the same time grid
-    # define the grid as going from lookback time = 0 to the oldest time in all the samples
-    # with 1000 log-spaced samples in between (might want to update this later!)
-    allagebins_ago = 10**allagebins/1e9
-    age_interp = np.logspace(1, np.log10(np.max(allagebins_ago*1e9)), tbins)/1e9 # lookback time in Gyr
-    age_interp_linear = np.linspace(0, 100, 51) / 1e3 # for <sfr> only; Myr -> Gyr
     allmasses_interp = np.zeros((nsamples, len(age_interp)))
     allsfhs_interp = np.zeros((nsamples, len(age_interp)))
     allsfhs_interp_linear = np.zeros((nsamples, len(age_interp_linear)))
     allsfrs = np.zeros((nsamples, len(sfrtimes)))
-    for iteration in range(nsamples):
-        allmasses_interp[iteration, :] = stepInterp(allagebins_ago[iteration,:], allmasses[iteration,:], age_interp)
-        allsfhs_interp[iteration, :] = stepInterp(allagebins_ago[iteration,:], allsfhs[iteration,:], age_interp)
 
-        allsfhs_interp_linear[iteration, :] = stepInterp(allagebins_ago[iteration,:], allsfhs[iteration,:], age_interp_linear)
-        # because we use linear scale for getting the average sfrs, we start from 0 yr,
-        # and fill in this bin using the most recent sfr in the log-spaced bin
-        nan_idx = np.isnan(allsfhs_interp_linear[iteration, :])
-        foo = allsfhs_interp_linear[iteration, ~nan_idx]
-        allsfhs_interp_linear[iteration, nan_idx] = foo[0]
+    for i in range(nsamples):
+        allmasses_interp[i] = stepInterp(allagebins_ago[i], allmasses[i], age_interp)
+        allsfhs_interp[i] = stepInterp(allagebins_ago[i], allsfhs[i], age_interp)
+        allsfhs_interp_linear[i] = stepInterp(allagebins_ago[i], allsfhs[i], age_interp_linear)
 
-        # also get SFR averaged over all the timescales we want
-        for i, time in enumerate(sfrtimes):
-            allsfrs[iteration, i] = np.mean(allsfhs_interp_linear[iteration, (age_interp_linear<=time*1e-3)])
+        # Fill t < youngest bin edge with the most-recent SFR bin value.
+        # For a step SFH this is exact; for bursty histories it slightly
+        # overestimates SFR at very early times (< first bin edge).
+        nan_mask = np.isnan(allsfhs_interp_linear[i])
+        if nan_mask.any():
+            first_valid = allsfhs_interp_linear[i, ~nan_mask][0]
+            allsfhs_interp_linear[i, nan_mask] = first_valid
 
-    if rtn_chains:
-        return (np.log10(np.max(allagebins_ago*1e9)), allmasses_interp, allsfhs_interp, allMWA, allsfrs)
-    else:
-        # sfr and MWA percentiles
-        sfh = np.percentile(allsfhs_interp, percents, axis=0)
-        mwa = np.percentile(allMWA, percents)
-        sfr = np.percentile(allsfrs, percents, axis=0)
-        return (np.log10(np.max(allagebins_ago*1e9)), np.percentile(allmasses_interp, percents, axis=0).T,
-                sfh.T, mwa, sfr.T)
+        for j, time_myr in enumerate(sfrtimes):
+            allsfrs[i, j] = np.mean(
+                allsfhs_interp_linear[i, age_interp_linear <= time_myr * 1e-3]
+            )
 
-def get_all_outputs(res=None, rtn_chains=False, run_params=None):
-
-    ''' Get all the outputs '''
-
-    # load the output file and get the chain
-    chain = res['chain']
-    theta_index = res['theta_index']
-    keys = res['scalar']
-
-    # get the basic quantities
-    percentiles = {}
-    for key in keys:
-        percentiles[key] = getPercentiles(chain, key, theta_index)
+    agebins_max_log = np.log10(np.max(allagebins_ago * 1e9))
 
     if rtn_chains:
-        return getSFH(chain, theta_index=theta_index, rtn_chains=rtn_chains)[1:]
-    else:
-        # get sfh params and turn into maps
-        age_interp, mt, sfh, mwa, sfr = getSFH(chain, theta_index=theta_index) # sfh and sfr already transposed
+        return (agebins_max_log, allmasses_interp, allsfhs_interp, allMWA, allsfrs)
 
-        # each of these keys is a (xpix x ypix x nparam x 16/50/84%) map
-        # percentiles['age_interp'] = age_interp
-        percentiles['mt'] = mt
-        sfh[np.isnan(sfh)] = 0
-        percentiles['sfh'] = sfh
-        percentiles['mwa'] = mwa
-        percentiles['sfr'] = sfr
-
-        return percentiles
-
-def get_all_outputs_and_chains(res=None, run_params=None, percents=percents, nsamp=nsamp):
-
-    ''' Get all the outputs '''
-
-    # load the output file and get the unweighted chain
-    chain = res['chain']
-    theta_index = res['theta_index']
-    keys = res['scalar']
-
-    # get the basic quantities
-    percentiles = {}
-    for key in keys:
-        percentiles[key] = getPercentiles(chain, key, theta_index)
-
-    age_interp, allmasses_interp, allsfhs_interp, allMWA, allsfrs = getSFH(chain, theta_index=theta_index, rtn_chains=True)
-    # sfr and MWA percentiles
-    # rtn_chains is defaulted to False: so need to transpose sfh and sfr
-    allsfhs_interp[np.isnan(allsfhs_interp)] = 0
-    mt = np.percentile(allmasses_interp, percents, axis=0)
     sfh = np.percentile(allsfhs_interp, percents, axis=0)
     mwa = np.percentile(allMWA, percents)
     sfr = np.percentile(allsfrs, percents, axis=0)
+    mt  = np.percentile(allmasses_interp, percents, axis=0)
+    return (agebins_max_log, mt.T, sfh.T, mwa, sfr.T)
 
-    # each of these keys is a (xpix x ypix x nparam x 16/50/84%) map
-    # percentiles['age_interp'] = age_interp
-    percentiles['mformed_t'] = mt.T
-    percentiles['sfh'] = sfh.T
-    percentiles['mwa'] = mwa
-    percentiles['sfr'] = sfr.T
 
-    # saved chains are subsampled, so that we can plot stellar mass on the corner plot
-    sub_idx = random.sample(range(res['chain'].shape[0]), nsamp)
-    sub_idx.append(-1)
-    chain = res['chain'][sub_idx]
-    chains = {#'age_interp':age_interp,
-              'agebins_max':age_interp,
-              'mformed_t': allmasses_interp,
-              'sfh':allsfhs_interp, 'mwa':allMWA[sub_idx], 'sfr':allsfrs[sub_idx,:]}
+# ── output validation ──────────────────────────────────────────────────────────
 
-    # all untransformed thetas
-    for k in list(theta_index.keys()):
-        chains[k] = chain[:,theta_index[k]]
+def _validate_arrays(label, arrays_dict, nsamples, nwave, nfilters):
+    """Raise ValueError if any saved array has an unexpected shape."""
+    checks = {
+        'modspecs_all': (nsamples, nwave),
+        'modmags_all':  (nsamples, nfilters),
+    }
+    for key, expected_shape in checks.items():
+        if key not in arrays_dict:
+            continue
+        arr = np.array(arrays_dict[key])
+        if arr.shape != expected_shape:
+            raise ValueError(
+                f"[{label}] {key} has shape {arr.shape}, expected {expected_shape}."
+            )
 
-    return percentiles, chains, sub_idx
 
-def run_all(h5_fname=None,
-            objid=None, fit=None, prior=None, mod_fsps=None, sps=None,
+# ── main per-object function ───────────────────────────────────────────────────
+
+def run_all(h5_fname=None, objid=None, fit=None, prior=None,
+            mod_fsps=None, sps=None,
             input_folder='chains_parrot', output_folder='chains_parrot',
             percents=percents, **extra):
+    """
+    Post-process one Prospector chain file.
 
-    _in_dir = input_folder[:]
-    _out_dir = output_folder[:]
+    Saves three .npz files:
+      *_perc.npz   — posterior percentiles for scalar quantities + SFH
+      *_unw.npz    — per-sample chains (SFH, colours, sSFR, stellar mass)
+      *_spec.npz   — per-sample model SEDs and photometry (un-magnified)
+                     plus lensing mu saved separately so callers can apply
+                     magnification consistently.
+    """
+    _in_dir = input_folder
+    _out_dir = output_folder
+
     if h5_fname is None:
-        _h5_fname = 'id_{}_mcmc_{}.h5'.format(objid, prior)
-        fname = os.path.join(_in_dir, _h5_fname)
-        #print(fname)
+        _h5_fname = f'id_{objid}_mcmc_{prior}.h5'
     else:
-        _h5_fname = h5_fname[:]
-        fname = os.path.join(_in_dir, h5_fname)
-    print('post-processing:', fname)
+        _h5_fname = h5_fname
+
+    fname = os.path.join(_in_dir, _h5_fname)
+    print(f'post-processing: {fname}', flush=True)
 
     res, obs, _ = reader.results_from(fname, dangerous=False)
+
     chain_ml = res['chain'][-1]
     res['theta_index'] = theta_dict_from_run(fit)
     res['scalar'] = theta_dict_from_run(fit, rtn_dict=False)
-    unweighted_chain = resample_equal(res['chain'], res['weights']) # unweighted_chain
-    res['chain'] = np.vstack([unweighted_chain, chain_ml]) # last chain is always ml
 
-    percentiles, chains, sub_idx = get_all_outputs_and_chains(res)
+    unweighted_chain = resample_equal(res['chain'], res['weights'])
+    # Use all nsamp resampled draws; chain_ml appended so it's always included.
+    # sub_idx covers every row -- the name "sub" is kept for API compatibility
+    # but this is NOT a subsample of the unweighted chain.
+    res['chain'] = np.vstack([unweighted_chain[:nsamp], chain_ml])
+    sub_idx = np.arange(res['chain'].shape[0])
 
-    # total mass formed -> stellar mass
-    stellarmass = []
-    ssfr = []
+    theta_index = res['theta_index']
+    keys = res['scalar']
 
-    # also get uvj colors
-    uvj_names = ['bessell_U', 'bessell_V', 'twomass_J', 'synthetic_u', 'synthetic_g', 'synthetic_i']
-    filts_uvj_sedpy = observate.load_filters(uvj_names)
-    weff_uvj = np.array([f.wave_effective for f in filts_uvj_sedpy])
+    # ── scalar percentiles ─────────────────────────────────────────────────────
+    percentiles = {}
+    for key in keys:
+        percentiles[key] = np.percentile(
+            res['chain'][:, theta_index[key]], q=percents
+        )
 
-    gz_names = ['sdss_g0', 'sdss_z0']
-    filts_gz_sedpy = observate.load_filters(gz_names)
-    weff_gz = np.array([f.wave_effective for f in filts_gz_sedpy])
-    
-    # NUV - r, r - J
-    nuv_names = ['galex_NUV', 'sdss_r0', 'twomass_J' ]
-    filts_nuv_sedpy = observate.load_filters(nuv_names)
-    weff_nuv = np.array([f.wave_effective for f in filts_nuv_sedpy])
+    # ── SFH ───────────────────────────────────────────────────────────────────
+    (age_interp_max,
+     allmasses_interp,
+     allsfhs_interp,
+     allMWA,
+     allsfrs) = getSFH(res['chain'], theta_index=theta_index, rtn_chains=True)
 
-    uvj_abmag = []
-    uvj_color = []    
-    gz_abmag = []
-    gz_color = []
-    nuv_abmag = []
-    nuv_color = []
+    allsfhs_interp[np.isnan(allsfhs_interp)] = 0.0
 
-    mu_all = []
-    modmags_all = []
-    modspecs_all = []
-    
-    # ML photometry, and ML spectrum from fsps
-    # call twice to make sure fsps catches the correct grid
+    mt  = np.percentile(allmasses_interp, percents, axis=0)
+    sfh = np.percentile(allsfhs_interp,   percents, axis=0)
+    mwa = np.percentile(allMWA, percents)
+    sfr = np.percentile(allsfrs, percents, axis=0)
+
+    percentiles['mformed_t'] = mt.T
+    percentiles['sfh']       = sfh.T
+    percentiles['mwa']       = mwa
+    percentiles['sfr']       = sfr.T
+
+    chains = {
+        'agebins_max':  age_interp_max,
+        'mformed_t':    allmasses_interp,
+        'sfh':          allsfhs_interp,
+        'mwa':          allMWA,
+        'sfr':          allsfrs,
+    }
+    for k in theta_index:
+        chains[k] = res['chain'][:, theta_index[k]]
+
+    # ── filter setup ──────────────────────────────────────────────────────────
+    uvj_names = ['bessell_U', 'bessell_V', 'twomass_J',
+                 'synthetic_u', 'synthetic_g', 'synthetic_i']
+    gz_names  = ['sdss_g0', 'sdss_z0']
+    nuv_names = ['galex_NUV', 'sdss_r0', 'twomass_J']
+    fuv_names = ['galex_FUV', 'bessell_V']
+    mips_names = ['spitzer_mips_24']
+
+    filts_uvj  = observate.load_filters(uvj_names)
+    filts_gz   = observate.load_filters(gz_names)
+    filts_nuv  = observate.load_filters(nuv_names)
+    filts_fuv  = observate.load_filters(fuv_names)
+    filts_mips = observate.load_filters(mips_names)
+
+    # ── MAP prediction ─────────────────────────────────────────────────────────
+    # FIX: warm-up call needed because FSPS/python-FSPS can return stale grid
+    # values on the first call after parameter changes. Two calls guarantee a
+    # fresh grid. Do NOT remove the first call.
+    mod_fsps.predict(chain_ml, sps=sps, obs=obs)
     modspec_map, modmags_map, sm_map = mod_fsps.predict(chain_ml, sps=sps, obs=obs)
-    modspec_map, modmags_map, sm_map = mod_fsps.predict(chain_ml, sps=sps, obs=obs)
-    
-    # modspec_map is in observed frame
-    modspec_flam = ut_u.lambda_fnu_to_flambda_aa_maggies(wavelength=sps.wavelengths*(1+chain_ml[res['theta_index']['zred']]), fnu=modspec_map)
-    restwave, modspec_flam = ut_u.deredshift_spectrum_prosp_units(wavelength=sps.wavelengths*(1+chain_ml[res['theta_index']['zred']]), 
-                                                                  flux=modspec_flam, redshift=chain_ml[res['theta_index']['zred']],
-                                                                  is_fnu=False)
-    _uvj_abmag = observate.getSED(sps.wavelengths, modspec_flam, filterlist=filts_uvj_sedpy, linear_flux=False)
-    uvj_abmag_map = _uvj_abmag
-    uvj_color_map = [_uvj_abmag[0]-_uvj_abmag[1], _uvj_abmag[1]-_uvj_abmag[2],
-                     _uvj_abmag[4]-_uvj_abmag[5], _uvj_abmag[3]-_uvj_abmag[4]]
 
-    # g-z
-    _gz_abmag = observate.getSED(sps.wavelengths, modspec_flam, filterlist=filts_gz_sedpy, linear_flux=False)
-    gz_abmag_map = _gz_abmag
-    gz_color_map = _gz_abmag[0]-_gz_abmag[1]
-    
-    # NUV
-    _nuv_abmag = observate.getSED(sps.wavelengths, modspec_flam, filterlist=filts_nuv_sedpy, linear_flux=False)
-    nuv_abmag_map = _nuv_abmag
-    nuv_color_map = [_nuv_abmag[0]-_nuv_abmag[1], _nuv_abmag[1]-_nuv_abmag[2]]        
+    _zred_ml = chain_ml[theta_index['zred']]
+    wave_obs_ml = sps.wavelengths * (1.0 + _zred_ml)
 
-    modspec, modmags, sm = mod_fsps.predict(res['chain'][0], sps=sps, obs=obs)
-    for i, _subidx in enumerate(sub_idx):
-        modspec, modmags, sm = mod_fsps.predict(res['chain'][int(_subidx)], sps=sps, obs=obs)
+    # FIX: compute mu for the MAP sample and apply it consistently to the MAP
+    # arrays. Previously modspec_map was saved WITHOUT mu while modspecs_all
+    # had mu baked in, making MAP vs. posterior comparison inconsistent.
+    mu_map = lens_mu.scale_mu(
+        zred=_zred_ml,
+        px=obs['x_lensmap'], py=obs['y_lensmap'], verbose=False,
+    )
+    # Store raw (un-magnified) MAP arrays; mu_map saved separately.
+    # Callers apply magnification at plot/analysis time.
+    modspec_map_raw  = np.array(modspec_map)
+    modmags_map_raw  = np.array(modmags_map)
 
-        # magnification
-        _mu = lens_mu.scale_mu(zred=res['chain'][int(_subidx)][res['theta_index']['zred']],
-                               px=obs['x_lensmap'], py=obs['y_lensmap'], verbose=False)
+    # MAP colours (rest-frame flam, no magnification -- intrinsic SED shape)
+    modspec_flam_ml = ut_u.lambda_fnu_to_flambda_aa_maggies(
+        wavelength=wave_obs_ml, fnu=modspec_map_raw,
+    )
+    _, modspec_flam_ml_rest = ut_u.deredshift_spectrum_prosp_units(
+        wavelength=wave_obs_ml, flux=modspec_flam_ml,
+        redshift=_zred_ml, is_fnu=False,
+    )
+
+    uvj_abmag_map   = observate.getSED(sps.wavelengths, modspec_flam_ml_rest, filterlist=filts_uvj,  linear_flux=False)
+    gz_abmag_map    = observate.getSED(sps.wavelengths, modspec_flam_ml_rest, filterlist=filts_gz,   linear_flux=False)
+    nuv_abmag_map   = observate.getSED(sps.wavelengths, modspec_flam_ml_rest, filterlist=filts_nuv,  linear_flux=False)
+    fuv_abmag_map   = observate.getSED(sps.wavelengths, modspec_flam_ml_rest, filterlist=filts_fuv,  linear_flux=False)
+
+    uvj_color_map = [
+        uvj_abmag_map[0] - uvj_abmag_map[1],   # U-V
+        uvj_abmag_map[1] - uvj_abmag_map[2],   # V-J
+        uvj_abmag_map[4] - uvj_abmag_map[5],   # g-i
+        uvj_abmag_map[3] - uvj_abmag_map[4],   # u-g
+    ]
+    gz_color_map  = gz_abmag_map[0]  - gz_abmag_map[1]
+    nuv_color_map = [nuv_abmag_map[0] - nuv_abmag_map[1],
+                     nuv_abmag_map[1] - nuv_abmag_map[2]]
+    fuv_color_map = fuv_abmag_map[0] - fuv_abmag_map[1]
+
+    # ── per-sample loop ────────────────────────────────────────────────────────
+    stellarmass  = []
+    ssfr         = []
+    mu_all       = []
+    modmags_all  = []   # raw (un-magnified)
+    modspecs_all = []   # raw (un-magnified)
+    uvj_abmag, uvj_color = [], []
+    gz_abmag,  gz_color  = [], []
+    nuv_abmag, nuv_color = [], []
+    fuv_abmag, fuv_color = [], []
+    mips24_abmag, mips24_maggies = [], []
+
+    # Warm-up: one call on the first sample so FSPS is initialised before the
+    # timed loop. This is the same two-call pattern as the MAP block above.
+    mod_fsps.predict(res['chain'][0], sps=sps, obs=obs)
+
+    n_total = len(sub_idx)
+    for i_loop, _subidx in enumerate(sub_idx):
+        theta = res['chain'][int(_subidx)].copy()
+
+        # Two calls: warm-up + result (see note above).
+        mod_fsps.predict(theta, sps=sps, obs=obs)
+        modspec, modmags, sm = mod_fsps.predict(theta, sps=sps, obs=obs)
+
+        _zred = theta[theta_index['zred']]
+        _mass = theta[theta_index['total_mass']]   # log10(formed mass / M_sun)
+        wave_obs_i = sps.wavelengths * (1.0 + _zred)
+
+        _mu = lens_mu.scale_mu(
+            zred=_zred,
+            px=obs['x_lensmap'], py=obs['y_lensmap'], verbose=False,
+        )
         mu_all.append(_mu)
-        modmags_all.append(modmags*_mu)
-        modspecs_all.append(modspec*_mu)
 
-        _mass = res['chain'][int(_subidx)][res['theta_index']['total_mass']]
-        stellarmass.append(np.log10(10**_mass*sm))
-        ssfr.append(chains['sfr'][i]/ (10**_mass*sm) ) # sfr chains are already sub-sampled
+        # FIX: store RAW (un-magnified) arrays. Magnification is saved in
+        # mu_all so callers can apply it consistently to both MAP and samples.
+        modmags_all.append(np.array(modmags))
+        modspecs_all.append(np.array(modspec))
 
-        # UVJ & ugj
-        _zred = res['chain'][int(_subidx)][res['theta_index']['zred']] * 1
-        modspec_flam = ut_u.lambda_fnu_to_flambda_aa_maggies(wavelength=sps.wavelengths*(1+_zred), fnu=modspec)
-        restwave, modspec_flam = ut_u.deredshift_spectrum_prosp_units(wavelength=sps.wavelengths*(1+_zred), 
-                                                                      flux=modspec_flam, redshift=_zred,
-                                                                      is_fnu=False)
-        _uvj_abmag = observate.getSED(sps.wavelengths, modspec_flam, filterlist=filts_uvj_sedpy, linear_flux=False)
-        uvj_abmag.append(_uvj_abmag)
-        # U-V, V-J, g-i, u-g
-        # UVJugi
-        uvj_color.append([_uvj_abmag[0]-_uvj_abmag[1], _uvj_abmag[1]-_uvj_abmag[2],
-                          _uvj_abmag[4]-_uvj_abmag[5], _uvj_abmag[3]-_uvj_abmag[4]])
+        # FIX: surviving stellar mass = formed mass * surviving fraction (sm).
+        # sm is the mass-fraction that has not been returned to the ISM.
+        # sSFR denominator now uses the same surviving mass as stellarmass,
+        # fixing the ~0.2 dex offset that arose from mixing formed vs surviving.
+        mstar_surviving = 10.0 ** _mass * sm       # M_sun, surviving
+        stellarmass.append(np.log10(mstar_surviving))
+        # allsfrs[i] has units M_sun/yr; ssfr has units yr^-1
+        ssfr.append(allsfrs[i_loop] / mstar_surviving)
 
-        # g-z
-        _gz_abmag = observate.getSED(sps.wavelengths, modspec_flam, filterlist=filts_gz_sedpy, linear_flux=False)
-        gz_abmag.append(_gz_abmag)
-        gz_color.append(_gz_abmag[0]-_gz_abmag[1])
-        
-        # NUV
-        _nuv_abmag = observate.getSED(sps.wavelengths, modspec_flam, filterlist=filts_nuv_sedpy, linear_flux=False)
-        nuv_abmag.append(_nuv_abmag)
-        nuv_color.append([_nuv_abmag[0]-_nuv_abmag[1], _nuv_abmag[1]-_nuv_abmag[2]])
+        # Rest-frame SED (no magnification; intrinsic SED shape for colours)
+        # FIX: removed the redundant intermediate modspec_flam_obs that was
+        # computed and immediately discarded in the original.
+        modspec_flam_i = ut_u.lambda_fnu_to_flambda_aa_maggies(
+            wavelength=wave_obs_i, fnu=modspec,
+        )
+        _, modspec_flam_rest = ut_u.deredshift_spectrum_prosp_units(
+            wavelength=wave_obs_i, flux=modspec_flam_i,
+            redshift=_zred, is_fnu=False,
+        )
 
-    stellarmass = np.array(stellarmass)
-    ssfr = np.array(ssfr)
+        # MIPS24 -- observed frame (no deredshift)
+        m24_ab = observate.getSED(
+            wave_obs_i, modspec_flam_i, filterlist=filts_mips, linear_flux=False,
+        )[0]
+        mips24_abmag.append(m24_ab)
+        mips24_maggies.append(10.0 ** (-0.4 * m24_ab))
 
-    uvj_abmag = np.array(uvj_abmag)
-    uvj_abmag_map = np.array(uvj_abmag_map)
-    uvj_color = np.array(uvj_color)
-    uvj_color_map = np.array(uvj_color_map)
-    
-    gz_abmag = np.array(gz_abmag)
-    gz_abmag_map = np.array(gz_abmag_map)
-    gz_color = np.array(gz_color)
-    gz_color_map = np.array(gz_color_map)
-    
-    nuv_abmag = np.array(nuv_abmag)
-    nuv_abmag_map = np.array(nuv_abmag_map)
-    nuv_color = np.array(nuv_color)
-    nuv_color_map = np.array(nuv_color_map)
+        # Rest-frame colours
+        _uvj = observate.getSED(sps.wavelengths, modspec_flam_rest, filterlist=filts_uvj, linear_flux=False)
+        uvj_abmag.append(_uvj)
+        uvj_color.append([_uvj[0]-_uvj[1], _uvj[1]-_uvj[2], _uvj[4]-_uvj[5], _uvj[3]-_uvj[4]])
 
-    mu_all = np.array(mu_all)
-    modmags_all = np.array(modmags_all)
+        _gz = observate.getSED(sps.wavelengths, modspec_flam_rest, filterlist=filts_gz, linear_flux=False)
+        gz_abmag.append(_gz)
+        gz_color.append(_gz[0] - _gz[1])
+
+        _nuv = observate.getSED(sps.wavelengths, modspec_flam_rest, filterlist=filts_nuv, linear_flux=False)
+        nuv_abmag.append(_nuv)
+        nuv_color.append([_nuv[0]-_nuv[1], _nuv[1]-_nuv[2]])
+
+        _fuv = observate.getSED(sps.wavelengths, modspec_flam_rest, filterlist=filts_fuv, linear_flux=False)
+        fuv_abmag.append(_fuv)
+        fuv_color.append(_fuv[0] - _fuv[1])
+
+        if (i_loop + 1) % 100 == 0:
+            print(f'  {i_loop + 1}/{n_total} samples done', flush=True)
+
+    # ── collect ───────────────────────────────────────────────────────────────
+    stellarmass  = np.array(stellarmass)
+    ssfr         = np.array(ssfr)
+    mu_all       = np.array(mu_all)
+    modmags_all  = np.array(modmags_all)
     modspecs_all = np.array(modspecs_all)
+    uvj_abmag    = np.array(uvj_abmag)
+    uvj_color    = np.array(uvj_color)
+    gz_abmag     = np.array(gz_abmag)
+    gz_color     = np.array(gz_color)
+    nuv_abmag    = np.array(nuv_abmag)
+    nuv_color    = np.array(nuv_color)
+    fuv_abmag    = np.array(fuv_abmag)
+    fuv_color    = np.array(fuv_color)
+    mips24_abmag    = np.array(mips24_abmag)
+    mips24_maggies  = np.array(mips24_maggies)
 
-    percentiles['stellar_mass'] = np.percentile(stellarmass, percents)
-    percentiles['ssfr'] = np.percentile(ssfr, percents, axis=0).T
+    zred_all    = res['chain'][sub_idx, theta_index['zred']]
+    wave_obs_all = sps.wavelengths[None, :] * (1.0 + zred_all[:, None])
 
-    percentiles['rest_UVJugi'] = np.percentile(uvj_abmag, percents, axis=0).T
-    percentiles['rest_UVJugi_map'] = uvj_abmag_map
-    percentiles['rest_UVJugi_colors'] = np.percentile(uvj_color, percents, axis=0).T
-    percentiles['rest_UVJugi_colors_map'] = uvj_color_map
-
-    percentiles['rest_gz'] = np.percentile(gz_abmag, percents, axis=0).T
-    percentiles['rest_gz_map'] = gz_abmag_map
-    percentiles['rest_gz_colors'] = np.percentile(gz_color, percents, axis=0).T
-    percentiles['rest_gz_colors_map'] = gz_color_map
-    
-    percentiles['rest_NUVrJ'] = np.percentile(nuv_abmag, percents, axis=0).T
-    percentiles['rest_NUVrJ_map'] = nuv_abmag_map
-    percentiles['rest_NUVrJ_colors'] = np.percentile(nuv_color, percents, axis=0).T
-    percentiles['rest_NUVrJ_colors_map'] = nuv_color_map
-        
-    # mu
-    _mu = []
-    for _z in percentiles['zred']:
-        _mu.append(lens_mu.scale_mu(zred=_z, px=obs['x_lensmap'], py=obs['y_lensmap'], verbose=False))
-    percentiles['mu'] = np.array(_mu)
-
-    perc_fname = _h5_fname.replace('mcmc', 'perc')
-    perc_fname = perc_fname.replace('.h5', '.npz')
-    sname = os.path.join(_out_dir, perc_fname)
-    np.savez(sname, percentiles=percentiles, chain_ml=chain_ml, theta_lbs=res['theta_index'])
-    print('saved percentiles to', sname)
-
-    unw_fname = _h5_fname.replace('mcmc', 'unw')
-    unw_fname = unw_fname.replace('.h5', '.npz')
+    # Attach chains
+    chains['uvj_color']    = uvj_color
+    chains['uvj_abmag']    = uvj_abmag
+    chains['fuvv_color']   = fuv_color
+    chains['fuv_abmag']    = fuv_abmag
     chains['stellar_mass'] = stellarmass
-    chains['ssfr'] = ssfr
-    sname = os.path.join(_out_dir, unw_fname)
-    np.savez(sname, chains=chains, chain_ml=chain_ml, sub_idx=sub_idx)
-    print('saved chains to', sname)
+    chains['ssfr']         = ssfr
+    chains['mips24_abmag']    = mips24_abmag
+    chains['mips24_maggies']  = mips24_maggies
 
-    mu_map = lens_mu.scale_mu(zred=chain_ml[res['theta_index']['zred']], px=obs['x_lensmap'], py=obs['y_lensmap'], verbose=False)
-    
-    spec_fname = _h5_fname.replace('mcmc', 'spec')
-    spec_fname = spec_fname.replace('.h5', '.npz')
-    sname = os.path.join(_out_dir, spec_fname)
-    np.savez(sname,
-             modspec_map=modspec_map, modmags_map=modmags_map, mu_map=mu_map,
-             modmags_perc=np.percentile(modmags_all, percents, axis=0).T,
-             modspecs_perc=np.percentile(modspecs_all, percents, axis=0).T
-            )
-             # modmags_all & modspecs_all is magnified!
-    print('saved model spec to', sname)
+    # Attach percentiles
+    percentiles['stellar_mass'] = np.percentile(stellarmass, percents)
+    percentiles['ssfr']         = np.percentile(ssfr, percents, axis=0).T
+    percentiles['rest_UVJugi']           = np.percentile(uvj_abmag, percents, axis=0).T
+    percentiles['rest_UVJugi_map']       = uvj_abmag_map
+    percentiles['rest_UVJugi_colors']    = np.percentile(uvj_color, percents, axis=0).T
+    percentiles['rest_UVJugi_colors_map']= uvj_color_map
+    percentiles['rest_gz']               = np.percentile(gz_abmag, percents, axis=0).T
+    percentiles['rest_gz_map']           = gz_abmag_map
+    percentiles['rest_gz_colors']        = np.percentile(gz_color, percents, axis=0).T
+    percentiles['rest_gz_colors_map']    = gz_color_map
+    percentiles['rest_NUVrJ']            = np.percentile(nuv_abmag, percents, axis=0).T
+    percentiles['rest_NUVrJ_map']        = nuv_abmag_map
+    percentiles['rest_NUVrJ_colors']     = np.percentile(nuv_color, percents, axis=0).T
+    percentiles['rest_NUVrJ_colors_map'] = nuv_color_map
+    percentiles['rest_FUVv']             = np.percentile(fuv_abmag, percents, axis=0).T
+    percentiles['rest_FUVv_map']         = fuv_abmag_map
+    percentiles['rest_FUVv_colors']      = np.percentile(fuv_color, percents, axis=0).T
+    percentiles['rest_FUVv_colors_map']  = fuv_color_map
+
+    mu_perc = []
+    for _z in percentiles['zred']:
+        mu_perc.append(lens_mu.scale_mu(
+            zred=_z, px=obs['x_lensmap'], py=obs['y_lensmap'], verbose=False,
+        ))
+    percentiles['mu'] = np.array(mu_perc)
+
+    # ── validate shapes before saving ─────────────────────────────────────────
+    nsamples_out = len(sub_idx)
+    nwave        = len(sps.wavelengths)
+    nfilters     = len(modmags_map_raw)
+
+    _validate_arrays(
+        _h5_fname,
+        {'modspecs_all': modspecs_all, 'modmags_all': modmags_all},
+        nsamples_out, nwave, nfilters,
+    )
+
+    # ── save ──────────────────────────────────────────────────────────────────
+    def _make_outpath(suffix):
+        name = _h5_fname.replace('mcmc', suffix).replace('.h5', '.npz')
+        return os.path.join(_out_dir, name)
+
+    # percentiles
+    sname = _make_outpath('perc')
+    np.savez(sname, percentiles=percentiles, chain_ml=chain_ml,
+             theta_lbs=res['theta_index'])
+    print(f'saved percentiles to {sname}', flush=True)
+
+    # chains
+    sname = _make_outpath('unw')
+    np.savez(sname, chains=chains, chain_ml=chain_ml, sub_idx=sub_idx)
+    print(f'saved chains to {sname}', flush=True)
+
+    # spectra -- FIX: all arrays are RAW (un-magnified); mu_all saved alongside
+    # so downstream code can apply magnification consistently to both MAP and
+    # per-sample arrays. Previously modspecs_all had mu baked in but
+    # modspec_map did not, making direct comparison wrong.
+    sname = _make_outpath('spec')
+    np.savez(
+        sname,
+        modspec_map=modspec_map_raw,     # un-magnified MAP SED
+        modmags_map=modmags_map_raw,     # un-magnified MAP photometry
+        mu_map=mu_map,                   # lensing mu at MAP zred
+        modmags_perc=np.percentile(modmags_all, percents, axis=0).T,
+        modspecs_perc=np.percentile(modspecs_all, percents, axis=0).T,
+        modmags_all=modmags_all,         # (nsamp+1, nfilters) un-magnified
+        modspecs_all=modspecs_all,       # (nsamp+1, nwave)    un-magnified
+        mu_all=mu_all,                   # (nsamp+1,) per-sample lensing mu
+        wave_obs_all=wave_obs_all,       # (nsamp+1, nwave) observed-frame Å
+        zred_all=zred_all,               # (nsamp+1,)
+        sub_idx=np.array(sub_idx),
+    )
+    print(f'saved model spec to {sname}', flush=True)

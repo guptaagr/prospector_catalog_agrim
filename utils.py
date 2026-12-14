@@ -9,20 +9,21 @@ from astropy.table import Table
 from astropy.cosmology import WMAP9 as cosmo
 
 def rt_dir():
-
-    dat_dirs = ['/storage/home/bbw5389/group/',
-                '/Users/bwang/research/']
-
+    dat_dirs = [
+        '/storage/home/bbw5389/group/',
+               '/Users/bwang/research/',
+                '/storage/home/axg6018/research/',
+    ]
     for _dir in dat_dirs:
         if os.path.isdir(_dir): return _dir
 
 def data_dir(data='cwd'):
 
-    rt_roar = '/storage/home/bbw5389/group/'
+    rt_roar = '/storage/home/axg6018/research/'
     rt_mac = '/Users/bwang/research/'
 
     if data == 'cwd':
-        dat_dirs = [rt_roar + 'uncover_sps_gen1/stellar_pop_catalog_mb/',
+        dat_dirs = [rt_roar + 'uncover_sps_gen1/',
                     rt_mac + 'uncover_sps_gen1/stellar_pop_catalog_mb/'
                    ]
     elif data == 'pbeta':
@@ -34,7 +35,7 @@ def data_dir(data='cwd'):
                     rt_mac + 'uncover_sps_gen1/'
                    ]
     elif data == 'pirate':
-        dat_dirs = [rt_roar + 'sed/pirate/pirate/data/nn/',
+        dat_dirs = [rt_roar,
                     rt_mac + 'software/MathewsEtAl2023/data/']
     else:
         return None
@@ -49,9 +50,10 @@ def finished_id(indir=None, prior='phisfh', dtype='phot', rt_fname=False, verbos
     if indir is None:
         fnames = os.listdir()
     else:
-        fnames = os.listdir(indir)
+        fnames = os.listdir(os.path.expanduser(indir))
 
     i_str = 1 # id
+#     print(fnames)
 
     _idxs = []
     _fnames = []
@@ -66,18 +68,22 @@ def finished_id(indir=None, prior='phisfh', dtype='phot', rt_fname=False, verbos
         print('finished in', indir, dtype, len(_idxs))
 
     if rt_fname:
+#         print (_fnames)
         return _fnames
     else:
         return _idxs
 
 # ----------------- catalog specific
 
-def filter_dictionary(mb=True, alma=True):
+def filter_dictionary(mb=True, alma=False):
     '''alma bands includes upper limits, which requires special treatment;
     will be dealt with in get_cat_fnu() & get_cat_enu()
     '''
     if not mb:
-        filter_dict = {'f435w': 'acs_wfc_f435w',
+        filter_dict = {'f275wu': 'wfc3_uvis_f275w',
+                       'f336wu': 'wfc3_uvis_f336w',
+                       'f606wu': 'wfc3_uvis_f606w',
+                       'f435w': 'acs_wfc_f435w',
                        'f606w': 'acs_wfc_f606w',
                        'f814w': 'acs_wfc_f814w',
                        'f090w': 'jwst_f090w',
@@ -92,10 +98,22 @@ def filter_dictionary(mb=True, alma=True):
                        'f356w': 'jwst_f356w',
                        'f410m': 'jwst_f410m',
                        'f444w': 'jwst_f444w',
+                       'f560w': 'jwst_f560w',
+                       'f770w': 'jwst_f770w',
+                       'f1000w': 'jwst_f1000w',
+                       'f1130w': 'jwst_f1130w',
+                       'f1280w': 'jwst_f1280w',
+                       'f1500w': 'jwst_f1500w',
+                       'f1800w': 'jwst_f1800w',
+                       'f2100w': 'jwst_f2100w',
+                       'f2550w': 'jwst_f2550w',
                        'alma':  '1d3mm'
                        }
     else:
-        filter_dict = {'f435w': 'acs_wfc_f435w',
+        filter_dict = {'f275wu': 'wfc3_uvis_f275w',
+                       'f336wu': 'wfc3_uvis_f336w',
+                       'f606wu': 'wfc3_uvis_f606w',
+                       'f435w': 'acs_wfc_f435w',
                        'f606w': 'acs_wfc_f606w',
                        'f814w': 'acs_wfc_f814w',
                        'f070w': 'jwst_f070w',
@@ -122,6 +140,16 @@ def filter_dictionary(mb=True, alma=True):
                        'f444w': 'jwst_f444w',
                        'f460m': 'jwst_f460m',
                        'f480m': 'jwst_f480m',
+                       'f444w': 'jwst_f444w',
+                       'f560w': 'jwst_f560w',
+                       'f770w': 'jwst_f770w',
+                       'f1000w': 'jwst_f1000w',
+                       'f1130w': 'jwst_f1130w',
+                       'f1280w': 'jwst_f1280w',
+                       'f1500w': 'jwst_f1500w',
+                       'f1800w': 'jwst_f1800w',
+                       'f2100w': 'jwst_f2100w',
+                       'f2550w': 'jwst_f2550w',
                        'alma':  '1d3mm'
                        }
     if not alma:

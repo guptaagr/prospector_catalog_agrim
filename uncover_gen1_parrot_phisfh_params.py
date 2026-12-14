@@ -90,7 +90,7 @@ if not os.path.exists(run_params['outdir']):
     print("new directory created:", run_params['outdir'])
 print(run_params)
 
-mdir = ut_cwd.data_dir('gen1') + 'phot_catalog/'
+mdir = ''
 cat = Table.read(mdir+catalog_file)
 
 if 'f_alma' in cat.colnames:
@@ -104,6 +104,7 @@ else:
 filter_dict = ut_cwd.filter_dictionary(mb=mb, alma=alma)
 filts = list(filter_dict.keys())
 filternames = list(filter_dict.values())
+print(filternames)
 # print(len(filts))
 
 def load_obs(idx=None, err_floor=0.05, **extras):

@@ -18,7 +18,7 @@ print(args)
 which_prior = args.prior
 catalog_file = args.catalog
 
-foo = args.indir
+foo = os.path.basename(os.path.normpath(args.indir))
 if foo.endswith('/'):
     foo = foo[:-1]
 sname = os.path.join(args.outdir, 'quant_{}_{}'.format(args.prior, foo)+'.npz')
@@ -26,7 +26,7 @@ print('will be saved to', sname)
 
 perc_dir = args.indir
 
-mdir = 'phot_catalog/'
+mdir = ''
 cat = Table.read(mdir+catalog_file)
 
 objid_list = []
@@ -76,6 +76,11 @@ rest_NUVrJ = []
 rest_NUVrJ_map = []
 rest_NUVrJ_colors = []
 rest_NUVrJ_colors_map = []
+
+rest_FUVv = []
+rest_FUVv_map = []
+rest_FUVv_colors = []
+rest_FUVv_colors_map = []
 
 print(perc_dir)
 all_files = os.listdir(perc_dir)
@@ -135,6 +140,11 @@ for this_file in all_files:
         rest_NUVrJ_colors.append(perc['rest_NUVrJ_colors'])
         rest_NUVrJ_colors_map.append(perc['rest_NUVrJ_colors_map'])
         
+        rest_FUVv.append(perc['rest_FUVv'])
+        rest_FUVv_map.append(perc['rest_FUVv_map'])
+        rest_FUVv_colors.append(perc['rest_FUVv_colors'])
+        rest_FUVv_colors_map.append(perc['rest_FUVv_colors_map'])
+        
         # make sure all theta idx are the same
         zred_ml.append(dat['chain_ml'][0])
 
@@ -159,7 +169,7 @@ np.savez(sname, objid=objid_list,
          mu=mu,
          rest_UVJugi=rest_UVJugi, rest_UVJugi_map=rest_UVJugi_map, rest_UVJugi_colors=rest_UVJugi_colors, rest_UVJugi_colors_map=rest_UVJugi_colors_map,
          rest_gz=rest_gz, rest_gz_map=rest_gz_map, rest_gz_colors=rest_gz_colors, rest_gz_colors_map=rest_gz_colors_map,
-         rest_NUVrJ=rest_NUVrJ, rest_NUVrJ_map=rest_NUVrJ_map, rest_NUVrJ_colors=rest_NUVrJ_colors, rest_NUVrJ_colors_map=rest_NUVrJ_colors_map,
+         rest_NUVrJ=rest_NUVrJ, rest_NUVrJ_map=rest_NUVrJ_map, rest_NUVrJ_colors=rest_NUVrJ_colors, rest_NUVrJ_colors_map=rest_NUVrJ_colors_map, rest_FUVv=rest_FUVv, rest_FUVv_map=rest_FUVv_map, rest_FUVv_colors=rest_FUVv_colors, rest_FUVv_colors_map=rest_FUVv_colors_map
         )
 
 print('length:', len(objid_list))

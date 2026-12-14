@@ -1,181 +1,227 @@
-import os, sys, time
+import os, sys, time, glob, re
 import numpy as np
 from astropy.table import Table
 
 def data_dir():
 
-    dat_dirs = ['/storage/home/bbw5389/group/',
-                '/Users/bwang/research/']
+    dat_dirs = ['/storage/home/axg6018/research/']
 
     for _dir in dat_dirs:
         if os.path.isdir(_dir): return _dir
 
-def run_params(pycmd, log_dir='log', acc='bc', i=0, jobname='p', wtime=48, env='prosp-dev'):
-    
-    jname = '{}_{}'.format(jobname, i)
-    
+def run_params(pycmd, log_dir='log', acc='cr', part='sla-prio',
+               i=0, jobname='p', days=7, hours=0, env='prospector39',
+               mem='4G', cpus=1):
+
+    jname = f"{jobname}_{i}"
     ts = time.strftime("%y%b%d-%H.%M", time.localtime())
+    wall = f"{int(days)}-{int(hours):02d}:00:00"
 
     if acc == 'bc':
-        txt_acc = '\n'.join(["#!/bin/bash -l",
-                             "#SBATCH --account=jql6565_bc\n"])
+        account   = "jql6565_bc"
+        partition = part
+        qos       = None
     elif acc == 'sc':
-        txt_acc = '\n'.join(["#!/bin/bash -l",
-                             "#SBATCH --account=jql6565_sc\n",
-                             "#SBATCH --mem=10G\n"])
+        account   = "jql6565_sc_default"
+        partition = "sla-prio"
+        qos       = "reserved"
+    elif acc == 'cr':
+        account   = "jql6565_cr_default"
+        partition = part
+        qos       = None
     else:
-        txt_acc = '\n'.join(["#!/bin/bash -l",
-                             "#SBATCH --account=open\n"])
-        
-    txt_acc += "#SBATCH --time={:d}:00:00\n".format(wtime)
+        account   = "open"
+        partition = part
+        qos       = None
 
-    txt_2 = '\n'.join([
+    header_lines = [
+        "#!/bin/bash -l",
+        f"#SBATCH --account={account}",
+    ]
+    if partition:
+        header_lines.append(f"#SBATCH --partition={partition}")
+    if qos:
+        header_lines.append(f"#SBATCH --qos={qos}")
+    header_lines += [
+        f"#SBATCH --time={wall}",
         "#SBATCH --nodes=1",
-        "#SBATCH --job-name={}".format(jname[:16]),
-        "#SBATCH --output={}/{}_{}.out".format(log_dir, jname, ts),
-        "#SBATCH --error={}/{}_{}.err".format(log_dir, jname, ts),
-        "",
+        f"#SBATCH --cpus-per-task={int(cpus)}",
+        f"#SBATCH --mem={mem}",
+        f"#SBATCH --job-name={jname[:16]}",
+        f"#SBATCH --output={log_dir}/{jname}_{ts}.out",
+        f"#SBATCH --error={log_dir}/{jname}_{ts}.err",
+        ""
+    ]
+    header = "\n".join(header_lines)
+
+    PYTHON = f"/storage/work/axg6018/.conda/envs/{env}/bin/python"
+
+    body = "\n".join([
         'now=$(date +"%T")',
         'echo "start time ... $now"',
         "",
-        'module load anaconda3',
-        "source activate {}".format(env),
+        f'echo "Python: {PYTHON}"',
+        f'{PYTHON} -c "import sys; print(sys.executable)"',
+        f'{PYTHON} -c "import sedpy; print(sedpy.__file__)"',
         "",
-        "cd /storage/home/bbw5389/group/uncover_sps_gen1/stellar_pop_catalog_mb",
-        "python {}".format(pycmd),
+        "cd /storage/home/axg6018/research/prospector_catalog_agrim",
+        pycmd.replace("python ", f"{PYTHON} "),
         "",
         'now=$(date +"%T")',
         'echo "end time ... $now"',
-        ""])
+        ""
+    ])
 
-    txt = txt_acc + txt_2
+    txt = header + body
 
-    f = open('_params.slurm','w')
-    f.write(txt)
-    f.close()
-    os.system('sbatch _params.slurm')
-    os.system('rm _params.slurm')
+    slurm_fn = f"_params_{jname}_{ts}.slurm"
+    with open(slurm_fn, "w") as f:
+        f.write(txt)
+
+    os.system(f"sbatch {slurm_fn}")
+    os.remove(slurm_fn)
     return None
 
 
 if __name__ == '__main__':
     
-    ver = 'v5.0.1_LW_SUPER'
+    ver = 'LW_Kf444w'
     spsver = 'spsv0.0'
 
     ################################## step 1. sed fit ####################################
 
-    catalog = 'UNCOVER_{}_CATALOG.fits'.format(ver)
+    catalog = 'UNCOVER_v5.5-setC_LW_SUPER_CATALOG_mMIRI_v0.4.fits'
+    catalog_path = '../phot_catalog/' + catalog
+    cat = Table.read(catalog_path)
 
-    cat = Table.read('../phot_catalog/' + catalog)
-    tot = np.arange(len(cat))
+#     h5dir  = os.path.expanduser('~/../../group/jql6565/default/agupta/chains_miri')
+#     outdir = h5dir
+    logdir = os.path.expanduser('~/../../group/jql6565/default/agupta/logs_miri')
+# #     os.makedirs(outdir, exist_ok=True)
+# #     os.makedirs(logdir, exist_ok=True)
 
-    '''
-    # the below is for fitting the missed objects, one per core.
-    tot = []
-    for _id in cat['id'].data:
-        if _id not in nfiles_phot:
-            tot.append(_id)
-    tot = np.array(tot)
-    print(tot)
-    tot = tot - 1 # id to idx # this only works if using the full phot catalog
-    ncores = len(tot)
-    '''
+#     # 1) Specify your target ID and find its row index in the catalog
+#     target_id = 29599  # <-- Replace with your object ID
+#     matches = np.where(cat['id'] == target_id)[0]
 
-    acc = 'bc'
-    ncores = 840 # number of cores to request
-    wtime = int(24*7) # time
+#     if len(matches) == 0:
+#         raise ValueError(f"ID {target_id} not found in {catalog}")
 
-    groups = np.array_split(tot, ncores) # divide the total number into xxx cores
+#     row_idx = int(matches[0])
+#     idx0 = row_idx
+#     idx1 = row_idx + 1
 
-    outdir = 'chains_parrot_{}_{}'.format(ver, spsver)
+#     # 2) Build the command for this single object
+#     script = (
+#         'uncover_gen1_parrot_phisfhzspec_params.py'
+#         if 'zspec' in catalog
+#         else 'uncover_gen1_parrot_phisfh_params.py'
+#     )
+#     cmd = f"python {script} --catalog {catalog_path} --idx0 {idx0} --idx1 {idx1} --outdir {outdir}"
 
-    isExist = os.path.exists(outdir)
-    if not isExist:
-        os.makedirs(outdir)
-        print("new output directory created:", outdir)
-    logdir = 'log/{}'.format(outdir)
-    isExist = os.path.exists(logdir)
-    if not isExist:
-        os.makedirs(logdir)
-        print("new log directory created:", logdir)
-   
-    for igroup in range(len(groups)):
-        idx0 = groups[igroup][0]
-        idx1 = groups[igroup][-1] + 1 # +1 b/c id1 is not included when running the fit
-        if 'zspec' in catalog:
-            _cmd = 'uncover_gen1_parrot_phisfhzspec_params.py --catalog {} --idx0 {} --idx1 {} --outdir {}'.format(catalog, idx0, idx1, outdir)
-        else:
-            _cmd = 'uncover_gen1_parrot_phisfh_params.py --catalog {} --idx0 {} --idx1 {} --outdir {}'.format(catalog, idx0, idx1, outdir)
-        if igroup == 0:
-            print(_cmd)
-        run_params(_cmd, jobname='mb', log_dir=logdir, acc=acc, i=idx0, wtime=wtime, env='prosp-dev')
-        time.sleep(0.05)
+#     print(f"Submitting ID {target_id} (row {row_idx}):\n{cmd}")
+
+#     # 3) Submit one job
+#     run_params(
+#         cmd,
+#         jobname=f'mb_id{target_id}',
+#         log_dir=logdir,
+#         part='basic',
+#         i=0,
+#         days=1,
+#         env='prospector39',
+#         cpus=1
+#     )
 
 
-    ################################ step 2. post-prsocessing ################################
+    ################################ step 2. post-processing ################################
 
     wtime = 48
-    catalog = 'UNCOVER_{}_CATALOG.fits'.format(ver)
+    catalog = 'UNCOVER_v5.5-setC_LW_SUPER_CATALOG_mMIRI_v0.4.fits'
+    catalog_path = '../phot_catalog/' + catalog
 
     sps = 'parrot'
     if 'zspec' in catalog:
         indir = 'chains_parrot_zspec_{}_{}'.format(ver, spsver)
         prior = 'phisfhzspec'
     else:
-        indir = 'chains_parrot_{}_{}'.format(ver, spsver)
+        indir = os.path.expanduser('~/../../group/jql6565/default/agupta/chains_miri')
         prior = 'phisfh'
 
     run = 'std'
     
-    outdir = indir
+#     outdir = os.path.expanduser('~/../../group/jql6565/default/agupta/postproc_miri')
     
-    if not os.path.exists(outdir):
-        os.makedirs(outdir)
-        print("new output directory created:", outdir)
-    logdir = 'log/{}'.format(outdir)
-    if not os.path.exists(logdir):
-        os.makedirs(logdir)
-        print("new log directory created:", logdir)
+#     if not os.path.exists(outdir):
+#         os.makedirs(outdir)
+#         print("new output directory created:", outdir)
+    logdir = os.path.expanduser('~/../../group/jql6565/default/agupta/logs_miri')
+#     if not os.path.exists(logdir):
+#         os.makedirs(logdir)
+#         print("new log directory created:", logdir)
 
-    acc = 'bc'
+# #     acc = 'open'
 
-    ids_file  = 'None' # can also pass a .txt file that contains the ids of the sources that need to perform the post-prsocessing on
+# #     ids_file  = os.path.expanduser('~/../../group/jql6565/default/agupta/object_ids.txt') # can also pass a .txt file that contains the ids of the sources that need to perform the post-processing on
 
-    ## have to be matched to that in postprocess_parrot_wrap.py
-    n_split_arr = 800 # number of cores
+#     ## have to be matched to that in postprocess_parrot_wrap.py
+#     n_split_arr = 1  # number of array chunks (NOT cores)
 
-    for i in range(n_split_arr):
-        _cmd = "postprocess_parrot_wrap.py --prior {} --fit 'fid' --catalog {} --indir {} --outdir {} --narr {} --iarr {} --ids_file {} --run {}".format(prior, catalog, indir, outdir, n_split_arr, i, ids_file, run)
-        if i == 0:
-            print(_cmd)
-        run_params(_cmd, log_dir=logdir, acc=acc, i=i, jobname='p', wtime=wtime, env='prosp-dev')
-        time.sleep(0.05)
+#     for i in range(n_split_arr):
+#         cmd = (
+#             "python postprocess_parrot_wrap.py "
+#             f"--prior {prior} --fit fid "
+#             f"--catalog {catalog_path} --indir {indir} --outdir {outdir} "
+#             f"--narr {n_split_arr} --iarr {i}"
+#         )
+#         if i == 0:
+#             print(cmd)
+
+#         run_params(
+#             cmd,
+#             log_dir=logdir,
+#             part='basic',  # or whatever you want
+#             i=i,
+#             jobname='p',
+#             days=3, hours=0,  # 48 hours
+#             env='prospector39',
+#             mem='4G',
+#             cpus=1
+#         )
+#         time.sleep(0.05)
+
 
 
     ########################## step 3. parse individual results into summary files ##########################
 
     prior = 'phisfh' # prospector-beta mass + sfh priors
+    indir = os.path.expanduser('~/../../group/jql6565/default/agupta/postproc_miri')
+    outdir = os.path.expanduser('~/../../group/jql6565/default/agupta/postproc_miri')
 
     # saves posterior moments
-    _cmd = 'save_perc.py --catalog UNCOVER_{}_CATALOG.fits --indir post_parrot_{}_{} --prior {}'.format(ver, ver, spsver, prior)
+    _cmd = 'python save_perc.py --indir {} --outdir {} --prior phisfh --catalog {}'.format(indir, outdir, catalog_path)
     print(_cmd)
-    run_params(_cmd, jobname='perc', oe_dir='log', acc='sc', i=0, wtime=10)
+    run_params(_cmd, jobname='perc', log_dir=logdir, acc='sc', i=0, days=1, env='prospector39', mem='32G')
 
-    # saves transformed chains (i.e., those published in the data release)
-    _cmd = 'save_chain.py --catalog UNCOVER_{}_CATALOG.fits --indir post_parrot_{}_{}'.format(ver, ver, spsver)
+#     saves transformed chains (i.e., those published in the data release)
+    _cmd = 'python save_chain.py --indir {} --outdir {} --prior phisfh'.format(indir, outdir)
     print(_cmd)
-    run_params(_cmd, jobname='chain', log_dir='log', acc='sc', i=0, wtime=10)
+    run_params(_cmd, jobname='chain', log_dir=logdir, acc='sc', i=0, days=1, env='prospector39', mem='64G')
 
     # saves zred, total_mass, logsfr_ratios
-    _cmd = 'save_chain_untrans.py --catalog UNCOVER_{}_CATALOG.fits --indir post_parrot_{}_{} --prior {}'.format(ver, ver, spsver, prior)
+    _cmd = 'python save_chain_untrans.py --indir {} --outdir {} --prior phisfh'.format(indir, outdir)
     print(_cmd)
-    run_params(_cmd, jobname='chainu', log_dir='log', acc='sc', i=0, wtime=10)
+    run_params(_cmd, jobname='chainu', log_dir=logdir, acc='sc', i=0, days=1, env='prospector39', mem='32G')
     
-    _cmd = 'save_sfh.py --catalog UNCOVER_{}_CATALOG.fits --indir post_parrot_{}_{}'.format(ver, ver, spsver)
+    _cmd = 'python save_sfh.py --indir {} --outdir {} --prior phisfh'.format(indir, outdir)
     print(_cmd)
-    run_params(_cmd, jobname='sfh', log_dir='log', acc='sc', i=0, wtime=10)
+    run_params(_cmd, jobname='sfh', log_dir=logdir, acc='sc', i=0, days=1, env='prospector39', mem='32G')
     
-    _cmd = 'save_spec.py --catalog UNCOVER_{}_CATALOG.fits --chain_indir chains_parrot_{}_{} --perc_indir chains_parrot_{}_{} --outdir results'.format(ver, ver, spsver, ver, spsver)
+    _cmd = (
+        "python save_spec.py "
+        f"--indir {indir} --outdir {outdir} "
+        f"--prior phisfh --catalog {catalog_path} "
+        "--skip_all_arrays"
+    )
     print(_cmd)
-    run_params(_cmd, jobname='spec', log_dir='log/', acc='sc', i=0, wtime=10)
+    run_params(_cmd, jobname='spec', log_dir=logdir, acc='sc', i=0, days=1, env='prospector39', mem='64G')

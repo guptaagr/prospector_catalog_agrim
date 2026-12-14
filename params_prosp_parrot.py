@@ -112,6 +112,13 @@ def params_parrot_phisfhfixzred(obs=None, **extra):
     redshift fixed to obs['zspec']
     '''
 
+    if obs is None or 'zspec' not in obs:
+        raise ValueError("params_parrot_phisfhfixzred requires obs['zspec']")
+
+    zspec = float(obs['zspec'])
+    if not np.isfinite(zspec) or zspec <= 0:
+        raise ValueError("obs['zspec'] must be a finite positive redshift")
+
     fit_order = ['nzsfh',
                  'dust2',
                  'dust_index',
@@ -128,8 +135,8 @@ def params_parrot_phisfhfixzred(obs=None, **extra):
     model_params = {}
 
     # --- BASIC PARAMETERS ---
-    model_params['nzsfh'] = {'N': 9, 'isfree': True, 'init': np.array([0.5,8,0.0,0,0,0,0,0,0]),
-                             'prior': PZ.PhiSFHfixZred(zred=obs['zspec'],
+    model_params['nzsfh'] = {'N': 9, 'isfree': True, 'init': np.array([zspec,8,0.0,0,0,0,0,0,0]),
+                             'prior': PZ.PhiSFHfixZred(zred=zspec,
                                                mass_mini=6.0, mass_maxi=12.5,
                                                z_mini=-1.98, z_maxi=0.19,
                                                logsfr_ratio_mini=-5.0, logsfr_ratio_maxi=5.0,
@@ -137,7 +144,7 @@ def params_parrot_phisfhfixzred(obs=None, **extra):
                                                const_phi=True)}
     model_params['zred'] = {'N': 1, 'isfree': False,
                             'depends_on': transforms.nzsfh_to_zred,
-                            'init': 0.5,
+                            'init': zspec,
                             'prior': priors.FastUniform(a=1e-3, b=20.0)}
 
     model_params['logmass'] = {'N': 1, 'isfree': False,

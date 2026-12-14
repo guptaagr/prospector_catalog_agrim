@@ -9,18 +9,19 @@ from prospect.models import ProspectorParams
 def rt_dir():
 
     dat_dirs = ['/storage/home/bbw5389/group/',
-                '/Users/bwang/research/']
+                '/Users/bwang/research/',
+                '/storage/home/axg6018/research/']
 
     for _dir in dat_dirs:
         if os.path.isdir(_dir): return _dir
 
 def data_dir(data='pirate'):
 
-    rt_roar = '/storage/home/bbw5389/group/'
+    rt_roar = '/storage/home/axg6018/research/'
     rt_mac = '/Users/bwang/research/'
 
     if data == 'pirate':
-        dat_dirs = [rt_roar + 'sed/pirate/pirate/data/nn/',
+        dat_dirs = [rt_roar,
                     rt_mac + 'software/MathewsEtAl2023/data/']
     else:
         return None

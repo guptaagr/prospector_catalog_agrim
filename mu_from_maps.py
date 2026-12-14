@@ -12,9 +12,11 @@ from astropy.cosmology import FlatLambdaCDM
 cosmo = FlatLambdaCDM(H0=70, Om0=0.3)
 
 def rt_dir():
-    rt_roar = '/storage/home/bbw5389/group/'
-    rt_mac = '/Users/bwang/research/'
-    dat_dirs = [rt_roar, rt_mac]
+    dat_dirs = [
+        '/storage/home/axg6018/research/',
+        '/storage/home/bbw5389/group/',
+        '/Users/bwang/research/',
+    ]
     for _dir in dat_dirs:
         if os.path.isdir(_dir): return _dir
 

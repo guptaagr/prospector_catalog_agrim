@@ -15,7 +15,7 @@ print(args)
 
 which_prior = args.prior
 
-foo = args.indir[:]
+foo = os.path.basename(os.path.normpath(args.indir))
 if foo.endswith('/'):
     foo = foo[:-1]
 sname = os.path.join(args.outdir, 'sfh_{}_{}'.format(args.prior, foo)+'.npz')

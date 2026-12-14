@@ -12,7 +12,7 @@ from prospect.sources import FastStepBasis
 from prospect.models.sedmodel import PolySpecModel
 
 import dynesty
-from pirate.independent_pixels.utils import get_phot
+# from pirate.independent_pixels.utils import get_phot
 
 import utils as ut_cwd
 import mu_from_maps as lens_mu
@@ -20,7 +20,7 @@ import postprocess_parrot as pp
 
 # - Parser with default arguments -
 parser = prospect.prospect_args.get_parser()
-parser.add_argument('--catalog', type=str, default=ut_cwd.fcat_phot_latest)
+parser.add_argument('--catalog', type=str, required=True)
 parser.add_argument('--idx0', type=int, default=0,
                     help="Range of galaxies to fit, from idx0 to idx1-1; zero-index row number of the catalog.")
 parser.add_argument('--idx1', type=int, default=1,
@@ -37,7 +37,7 @@ run_params.update({
 'free_gas_logu': False, # consistent with parrot
 'verbose': True,
 'dyn': args.dyn,
-'outdir': ut_cwd.data_dir('cwd')+args.outdir,
+'outdir': args.outdir,
 'nofork': True,
 # dynesty params
 'dynesty': True,
@@ -90,7 +90,7 @@ if not os.path.exists(run_params['outdir']):
     
 print(run_params)
 
-mdir = ut_cwd.data_dir('gen1') + 'phot_catalog/'
+mdir = '../uncover_sps_gen1/phot_catalog/'
 cat = Table.read(mdir+catalog_file)
 
 if 'f_alma' in cat.colnames:
